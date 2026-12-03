@@ -85,6 +85,7 @@ export interface ExtractMarkdownOptions {
   fallbackModel?: string;
   reasoning?: boolean;
   maxTokens?: number;
+  splitSpreads?: boolean;
   imagePath: string;
   maxAttempts?: number;
 }
@@ -98,6 +99,7 @@ export interface ProcessBatchOptions {
   fallbackModel?: string;
   reasoning?: boolean;
   maxTokens?: number;
+  splitSpreads?: boolean;
   apiKey?: string;
 }
 
@@ -138,6 +140,67 @@ export async function preprocessImageToDataUri(imagePath: string): Promise<strin
     .toBuffer();
 
   return `data:image/jpeg;base64,${buffer.toString("base64")}`;
+}
+
+/**
+ * Preprocesses an image into one Data URI, or two Data URIs (left page then right page)
+ * when `splitSpreads` is enabled and the rotated image is landscape (`width > height`).
+ */
+export async function preprocessImageToDataUris(
+  imagePath: string,
+  splitSpreads = false,
+): Promise<string[]> {
+  if (!splitSpreads) {
+    return [await preprocessImageToDataUri(imagePath)];
+  }
+
+  const { data, info } = await sharp(imagePath)
+    .rotate()
+    .flatten({ background: "#ffffff" })
+    .raw()
+    .toBuffer({ resolveWithObject: true });
+
+  const rawOptions = {
+    raw: {
+      width: info.width,
+      height: info.height,
+      channels: info.channels,
+    },
+  } as const;
+
+  if (info.width <= info.height) {
+    const buffer = await sharp(data, rawOptions)
+      .resize({ width: 2000, withoutEnlargement: true })
+      .jpeg({ quality: 85 })
+      .toBuffer();
+    return [`data:image/jpeg;base64,${buffer.toString("base64")}`];
+  }
+
+  const leftWidth = Math.floor(info.width / 2);
+  const rightWidth = info.width - leftWidth;
+
+  const [leftBuffer, rightBuffer] = await Promise.all([
+    sharp(data, rawOptions)
+      .extract({ left: 0, top: 0, width: leftWidth, height: info.height })
+      .resize({ width: 2000, withoutEnlargement: true })
+      .jpeg({ quality: 85 })
+      .toBuffer(),
+    sharp(data, rawOptions)
+      .extract({
+        left: leftWidth,
+        top: 0,
+        width: rightWidth,
+        height: info.height,
+      })
+      .resize({ width: 2000, withoutEnlargement: true })
+      .jpeg({ quality: 85 })
+      .toBuffer(),
+  ]);
+
+  return [
+    `data:image/jpeg;base64,${leftBuffer.toString("base64")}`,
+    `data:image/jpeg;base64,${rightBuffer.toString("base64")}`,
+  ];
 }
 
 /**
@@ -506,43 +569,61 @@ export async function extractMarkdownFromImage({
   fallbackModel,
   reasoning = false,
   maxTokens,
+  splitSpreads = false,
   imagePath,
   maxAttempts = 3,
 }: ExtractMarkdownOptions): Promise<string> {
-  const dataUri = await preprocessImageToDataUri(imagePath);
+  const dataUris = await preprocessImageToDataUris(imagePath, splitSpreads);
   const resolvedMaxTokens =
     maxTokens ?? (reasoning ? OCR_MAX_TOKENS_WITH_REASONING : OCR_MAX_TOKENS);
+  const trimmedFallback = fallbackModel?.trim();
+  const pageParts: string[] = [];
 
-  try {
-    return await requestModelMarkdown({
-      client,
-      model,
-      dataUri,
-      reasoning,
-      maxTokens: resolvedMaxTokens,
-      maxAttempts,
-    });
-  } catch (error) {
-    const trimmedFallback = fallbackModel?.trim();
-    if (
-      error instanceof OcrValidationError &&
-      trimmedFallback &&
-      trimmedFallback !== model
-    ) {
-      console.warn(
-        `  ⚠ Validación fallida en ${path.basename(imagePath)} con ${model} (${error.message}). Reintentando con fallback: ${trimmedFallback}...`,
-      );
-      return await requestModelMarkdown({
+  for (let partIndex = 0; partIndex < dataUris.length; partIndex++) {
+    const dataUri = dataUris[partIndex];
+    const partLabel =
+      dataUris.length > 1
+        ? ` (${partIndex === 0 ? "página izquierda" : "página derecha"})`
+        : "";
+
+    let markdownPart: string;
+    try {
+      markdownPart = await requestModelMarkdown({
         client,
-        model: trimmedFallback,
+        model,
         dataUri,
         reasoning,
         maxTokens: resolvedMaxTokens,
         maxAttempts,
       });
+    } catch (error) {
+      if (
+        error instanceof OcrValidationError &&
+        trimmedFallback &&
+        trimmedFallback !== model
+      ) {
+        console.warn(
+          `  ⚠ Validación fallida en ${path.basename(imagePath)}${partLabel} con ${model} (${error.message}). Reintentando con fallback: ${trimmedFallback}...`,
+        );
+        markdownPart = await requestModelMarkdown({
+          client,
+          model: trimmedFallback,
+          dataUri,
+          reasoning,
+          maxTokens: resolvedMaxTokens,
+          maxAttempts,
+        });
+      } else {
+        throw error;
+      }
     }
-    throw error;
+
+    if (markdownPart.trim()) {
+      pageParts.push(markdownPart.trim());
+    }
   }
+
+  return pageParts.join("\n\n");
 }
 
 /**
@@ -557,6 +638,7 @@ export async function processImagesBatch({
   fallbackModel,
   reasoning = false,
   maxTokens,
+  splitSpreads = false,
   apiKey,
 }: ProcessBatchOptions): Promise<BatchProcessSummary> {
   await ensureDir(cacheDir);
@@ -605,6 +687,7 @@ export async function processImagesBatch({
             fallbackModel,
             reasoning,
             maxTokens,
+            splitSpreads,
             imagePath: item.image.fullPath,
           });
 

@@ -28,6 +28,7 @@ interface CliOptions {
   fallbackModel?: string;
   concurrency: string;
   force: boolean;
+  splitSpreads: boolean;
 }
 
 async function main(): Promise<void> {
@@ -64,6 +65,11 @@ async function main(): Promise<void> {
     .option(
       "-f, --force",
       "Ignora la caché existente y vuelve a procesar todas las imágenes",
+      false,
+    )
+    .option(
+      "-s, --split-spreads",
+      "Recorta automáticamente fotos horizontales de libro abierto en página izquierda y derecha antes del OCR",
       false,
     );
 
@@ -121,6 +127,9 @@ async function main(): Promise<void> {
   );
   console.log(`Max tokens:   ${maxTokens}`);
   console.log(`Concurrencia: ${concurrency}`);
+  if (opts.splitSpreads) {
+    console.log("Doble página: recorte izq/der activado");
+  }
   console.log(`Caché:        ${cacheDir}${opts.force ? " (ignorada con --force)" : ""}`);
   console.log("");
 
@@ -133,6 +142,7 @@ async function main(): Promise<void> {
     fallbackModel,
     reasoning,
     maxTokens,
+    splitSpreads: opts.splitSpreads,
     apiKey: process.env.OPENROUTER_API_KEY,
   });
 
@@ -148,6 +158,7 @@ async function main(): Promise<void> {
   console.log("\nEnsamblando archivo EPUB...");
   const { outputPath, chapterCount } = await generateEpub({
     markdownPages: succeeded.map((item) => item.markdown),
+    pageFilenames: succeeded.map((item) => item.image.filename),
     title,
     author: opts.author,
     outputDir,

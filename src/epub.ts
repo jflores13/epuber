@@ -124,6 +124,7 @@ export interface MarkdownChapter {
 
 export interface GenerateEpubOptions {
   markdownPages: string[];
+  pageFilenames?: string[];
   title: string;
   author?: string;
   outputDir: string;
@@ -174,6 +175,213 @@ function stripInlineMarkdown(text: string): string {
     .replace(/(^|\W)_(.+?)_(?=\W|$)/g, "$1$2")
     .replace(/`(.+?)`/g, "$1")
     .trim();
+}
+
+function isSpecialMarkdownBlock(block: string): boolean {
+  const firstLine = block.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  return (
+    /^#{1,6}\s/.test(firstLine) ||
+    /^(\*{3,}|-{3,}|_{3,}|\*\s+\*\s+\*)$/.test(firstLine) ||
+    /^>/.test(firstLine) ||
+    /^(?:`{3,}|~{3,})/.test(firstLine) ||
+    /^([-*+]|\d+[.)])\s/.test(firstLine) ||
+    /^\|/.test(firstLine)
+  );
+}
+
+function endsWithTerminalPunctuation(text: string): boolean {
+  const stripped = text.trim().replace(/[*_"'”’»)\]]+$/, "");
+  return /[.!?…:]$/.test(stripped);
+}
+
+function splitIntoMarkdownBlocks(markdown: string): string[] {
+  const lines = markdown.split(/\r?\n/);
+  const blocks: string[] = [];
+  let currentLines: string[] = [];
+  let inFence: { char: "`" | "~"; length: number } | null = null;
+
+  const flush = () => {
+    const joined = currentLines.join("\n").trim();
+    if (joined) {
+      blocks.push(joined);
+    }
+    currentLines = [];
+  };
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const char = marker[0] as "`" | "~";
+      const length = marker.length;
+
+      if (!inFence) {
+        inFence = { char, length };
+      } else if (inFence.char === char && length >= inFence.length) {
+        inFence = null;
+      }
+
+      currentLines.push(line);
+      continue;
+    }
+
+    if (!inFence && line.trim() === "") {
+      flush();
+      continue;
+    }
+
+    currentLines.push(line);
+  }
+
+  flush();
+  return blocks;
+}
+
+function tryMergeBlocks(
+  prev: string,
+  next: string,
+  allowUppercaseStart: boolean,
+): string | null {
+  const prevTrimmed = prev.trim();
+  const nextTrimmed = next.trim();
+  if (!prevTrimmed || !nextTrimmed) {
+    return null;
+  }
+
+  if (
+    isSpecialMarkdownBlock(prevTrimmed) ||
+    isSpecialMarkdownBlock(nextTrimmed)
+  ) {
+    return null;
+  }
+
+  if (/^[—–]/.test(nextTrimmed)) {
+    return null;
+  }
+
+  if (prevTrimmed.length < 80 && !/[a-záéíóúñ]/.test(prevTrimmed)) {
+    return null;
+  }
+
+  if (endsWithTerminalPunctuation(prevTrimmed)) {
+    return null;
+  }
+
+  if (/[a-záéíóúñ]-$/i.test(prevTrimmed) && /^[a-záéíóúñ]/.test(nextTrimmed)) {
+    return prevTrimmed.slice(0, -1) + nextTrimmed;
+  }
+
+  if (/^[a-záéíóúñ,;)\]]/.test(nextTrimmed)) {
+    return `${prevTrimmed} ${nextTrimmed}`;
+  }
+
+  if (allowUppercaseStart && /[a-záéíóúñ,;—]$/i.test(prevTrimmed)) {
+    return `${prevTrimmed} ${nextTrimmed}`;
+  }
+
+  return null;
+}
+
+/**
+ * Joins paragraphs split mid-sentence inside a single OCR page
+ * (e.g., between left and right pages of a two-page spread).
+ */
+export function mergeInternalBrokenParagraphs(pageMarkdown: string): string {
+  const blocks = splitIntoMarkdownBlocks(pageMarkdown);
+  if (blocks.length <= 1) {
+    return pageMarkdown.trim();
+  }
+
+  const merged: string[] = [blocks[0]];
+  for (let i = 1; i < blocks.length; i++) {
+    const prev = merged[merged.length - 1];
+    const next = blocks[i];
+    const combined = tryMergeBlocks(prev, next, false);
+    if (combined !== null) {
+      merged[merged.length - 1] = combined;
+    } else {
+      merged.push(next);
+    }
+  }
+
+  return merged.join("\n\n");
+}
+
+/**
+ * Concatenates OCR pages while stitching mid-sentence paragraph breaks both
+ * within each page and across consecutive page boundaries.
+ */
+export function stitchMarkdownPages(markdownPages: string[]): string {
+  const combinedBlocks: string[] = [];
+
+  for (const rawPage of markdownPages) {
+    const trimmedPage = rawPage.trim();
+    if (!trimmedPage) {
+      continue;
+    }
+
+    const cleanedPage = mergeInternalBrokenParagraphs(trimmedPage);
+    const pageBlocks = splitIntoMarkdownBlocks(cleanedPage);
+    if (pageBlocks.length === 0) {
+      continue;
+    }
+
+    if (combinedBlocks.length === 0) {
+      combinedBlocks.push(...pageBlocks);
+      continue;
+    }
+
+    const lastIdx = combinedBlocks.length - 1;
+    const mergedBoundary = tryMergeBlocks(
+      combinedBlocks[lastIdx],
+      pageBlocks[0],
+      true,
+    );
+    if (mergedBoundary !== null) {
+      combinedBlocks[lastIdx] = mergedBoundary;
+      combinedBlocks.push(...pageBlocks.slice(1));
+    } else {
+      combinedBlocks.push(...pageBlocks);
+    }
+  }
+
+  return combinedBlocks.join("\n\n");
+}
+
+/**
+ * Detects potential inverted two-page spreads where an H1 (`# `) heading is
+ * followed later in the same OCR file by a paragraph starting in lowercase.
+ */
+export function detectInvertedPageWarnings(
+  pages: Array<{ filename: string; markdown: string }>,
+): string[] {
+  const warnings: string[] = [];
+
+  for (const page of pages) {
+    const blocks = splitIntoMarkdownBlocks(page.markdown);
+    let seenH1: string | null = null;
+
+    for (const block of blocks) {
+      if (/^#\s+/.test(block)) {
+        seenH1 = block.split(/\r?\n/, 1)[0]?.trim() ?? block;
+        continue;
+      }
+
+      if (
+        seenH1 &&
+        !isSpecialMarkdownBlock(block) &&
+        /^[a-záéíóúñ]/.test(block)
+      ) {
+        const snippet = block.replace(/\s+/g, " ").slice(0, 60);
+        warnings.push(
+          `Posible página invertida en ${page.filename}: el título "${seenH1}" aparece antes de una continuación en minúscula ("${snippet}...").`,
+        );
+        break;
+      }
+    }
+  }
+
+  return warnings;
 }
 
 /**
@@ -252,14 +460,24 @@ export function splitMarkdownIntoChapters(
  */
 export async function generateEpub({
   markdownPages,
+  pageFilenames,
   title,
   author,
   outputDir,
 }: GenerateEpubOptions): Promise<GenerateEpubResult> {
-  const combinedMarkdown = markdownPages
-    .map((page) => page.trim())
-    .filter((page) => page.length > 0)
-    .join("\n\n");
+  if (pageFilenames && pageFilenames.length === markdownPages.length) {
+    const warnings = detectInvertedPageWarnings(
+      markdownPages.map((markdown, idx) => ({
+        filename: pageFilenames[idx],
+        markdown,
+      })),
+    );
+    for (const warning of warnings) {
+      console.warn(`  ⚠ ${warning}`);
+    }
+  }
+
+  const combinedMarkdown = stitchMarkdownPages(markdownPages);
 
   const markdownChapters = splitMarkdownIntoChapters(combinedMarkdown, title);
 

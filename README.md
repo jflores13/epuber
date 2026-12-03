@@ -5,8 +5,9 @@ A Node.js / TypeScript CLI tool that digitizes folders of document page images u
 ## How It Works
 
 1. **Image Discovery & Natural Sorting**: Scans the input folder for `.jpg`, `.jpeg`, `.png`, and `.webp` files and sorts them in natural numeric order (e.g., `page_2.jpg` before `page_10.jpg`).
-2. **Preprocessing**: Each image is auto-rotated using EXIF metadata, flattened onto a white background, resized to a maximum width of 2000px (without upscaling), compressed as JPEG (quality 85), and encoded as a Base64 Data URI via `sharp`.
-3. **AI Vision OCR**: Sends each page to OpenRouter's Chat Completions API (defaulting to `google/gemini-2.5-flash` at `temperature: 0`) with a structured OCR prompt that:
+2. **Preprocessing**: Each image is auto-rotated using EXIF metadata (images without valid EXIF orientation tags should already be upright), flattened onto a white background, resized to a maximum width of 2000px (without upscaling), compressed as JPEG (quality 85), and encoded as a Base64 Data URI via `sharp`. When `-s, --split-spreads` is enabled, landscape images (`width > height`) are split vertically down the middle into separate left and right pages, while portrait images (`width <= height`) are kept intact.
+3. **AI Vision OCR**: Sends each page to OpenRouter's Chat Completions API (defaulting to `google/gemini-2.5-flash` at `temperature: 0.2`) with a structured OCR prompt that:
+   - Supports single-page images, two-page open-book spreads (transcribing the entire left page top-to-bottom before the right page), or a mix of both in the same folder.
    - Preserves semantic Markdown (headings, paragraphs, bold/italic, lists, blockquotes, and tables).
    - Strips page numbers, running headers, and decorative footers.
    - Rejoins hyphenated words split across line breaks.
@@ -60,6 +61,13 @@ npm start -- -i ./paginas -o ./salida -t "My Book Title" -a "Author Name"
 | `-m, --model <modelo>` | OpenRouter model ID (overrides `OPENROUTER_MODEL`) | No | `google/gemini-2.5-flash` |
 | `-c, --concurrency <número>` | Maximum number of images processed in parallel | No | `3` |
 | `-f, --force` | Ignore existing `.cache` and re-process all images | No | `false` |
+| `-s, --split-spreads` | Split landscape (`width > height`) open-book photos into left and right pages before OCR | No | `false` |
+
+### Image Layout & Orientation
+
+- **Single-page, two-page spreads, or mixed**: By default, the OCR prompt handles single-page photos, two-page open-book spreads (reading left page then right page), or folders containing a mix of both.
+- **Orientation matters**: Automatic rotation relies on EXIF metadata. If your images lack valid EXIF orientation tags, make sure they are upright before running `epuber`.
+- **Using `--split-spreads`**: Enable `-s, --split-spreads` when your two-page spreads are landscape (`width > height`) and you want each half sent to OCR separately. Portrait images (`width <= height`) are not split, making mixed folders work cleanly as long as single pages are portrait and spreads are landscape. Avoid `--split-spreads` if you have landscape single-page photos, as they will be cut in half.
 
 ### Available Scripts
 
