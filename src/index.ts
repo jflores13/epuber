@@ -8,6 +8,7 @@ import {
   getCacheDir,
   listSortedImages,
   parsePositiveInt,
+  validateOutputDir,
 } from "./utils.js";
 
 const DEFAULT_MODEL = "google/gemini-2.5-flash";
@@ -79,6 +80,8 @@ async function main(): Promise<void> {
       `No se encontraron imágenes soportadas (.jpg, .jpeg, .png, .webp) en: ${inputDir}`,
     );
   }
+
+  await validateOutputDir(outputDir);
 
   console.log(`Título:       ${title}`);
   if (opts.author?.trim()) {

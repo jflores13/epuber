@@ -34,6 +34,26 @@ const RETRYABLE_NETWORK_CODES = new Set([
   "UND_ERR_SOCKET",
 ]);
 
+const REQUEST_TIMEOUT_MS = 120_000;
+const MAX_RETRY_AFTER_MS = 60_000;
+
+export class OpenRouterResponseError extends Error {
+  status?: number;
+
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "OpenRouterResponseError";
+    this.status = status;
+  }
+}
+
+interface OpenRouterErrorEnvelope {
+  error?: {
+    code?: number | string;
+    message?: string;
+  };
+}
+
 export interface ExtractMarkdownOptions {
   client: OpenAI;
   model: string;
@@ -75,12 +95,13 @@ export interface BatchProcessSummary {
 }
 
 /**
- * Preprocesses an image: EXIF auto-rotation, resize up to 2000px width,
- * JPEG compression (quality 85), and Base64 Data URI encoding.
+ * Preprocesses an image: EXIF auto-rotation, white background flattening for transparency,
+ * resize up to 2000px width, JPEG compression (quality 85), and Base64 Data URI encoding.
  */
 export async function preprocessImageToDataUri(imagePath: string): Promise<string> {
   const buffer = await sharp(imagePath)
     .rotate()
+    .flatten({ background: "#ffffff" })
     .resize({ width: 2000, withoutEnlargement: true })
     .jpeg({ quality: 85 })
     .toBuffer();
@@ -89,19 +110,54 @@ export async function preprocessImageToDataUri(imagePath: string): Promise<strin
 }
 
 /**
- * Normalizes model output and strips accidental wrapping markdown code fences.
+ * Normalizes model output and strips an outer wrapping markdown code fence
+ * only when the fence wraps the entire response without closing early.
  */
 export function cleanMarkdownOutput(raw: string): string {
-  let cleaned = raw.trim();
+  const cleaned = raw.trim();
+  const lines = cleaned.split(/\r?\n/);
 
-  const fencedMatch = cleaned.match(
-    /^```(?:markdown|md)?\s*\r?\n([\s\S]*?)\r?\n```$/i,
-  );
-  if (fencedMatch) {
-    cleaned = fencedMatch[1].trim();
+  if (lines.length < 2) {
+    return cleaned;
   }
 
-  return cleaned;
+  const openMatch = lines[0].match(/^(`{3,}|~{3,})(?:markdown|md)?\s*$/i);
+  if (!openMatch) {
+    return cleaned;
+  }
+
+  const fenceChar = openMatch[1][0];
+  const fenceLen = openMatch[1].length;
+  const closeRegex = new RegExp(`^${fenceChar}{${fenceLen},}\\s*$`);
+
+  if (!closeRegex.test(lines[lines.length - 1])) {
+    return cleaned;
+  }
+
+  const innerLines = lines.slice(1, -1);
+  let nestedFence: { char: string; len: number } | null = null;
+
+  for (const line of innerLines) {
+    const match = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (!match) {
+      continue;
+    }
+
+    const ch = match[1][0];
+    const len = match[1].length;
+    const rest = match[2].trim();
+
+    if (!nestedFence) {
+      if (ch === fenceChar && len >= fenceLen && rest === "") {
+        return cleaned;
+      }
+      nestedFence = { char: ch, len };
+    } else if (ch === nestedFence.char && len >= nestedFence.len && rest === "") {
+      nestedFence = null;
+    }
+  }
+
+  return innerLines.join("\n").trim();
 }
 
 /**
@@ -113,6 +169,7 @@ export function createOpenRouterClient(apiKey: string): OpenAI {
     apiKey,
     baseURL: "https://openrouter.ai/api/v1",
     maxRetries: 0,
+    timeout: REQUEST_TIMEOUT_MS,
     defaultHeaders: {
       "HTTP-Referer": "https://github.com/epuber",
       "X-Title": "epuber",
@@ -259,7 +316,28 @@ export async function extractMarkdownFromImage({
         ],
       });
 
-      const content = response.choices?.[0]?.message?.content;
+      const embeddedError = (response as unknown as OpenRouterErrorEnvelope)
+        .error;
+      if (embeddedError) {
+        const numericCode =
+          typeof embeddedError.code === "number"
+            ? embeddedError.code
+            : typeof embeddedError.code === "string" &&
+                /^\d+$/.test(embeddedError.code)
+              ? Number.parseInt(embeddedError.code, 10)
+              : undefined;
+        throw new OpenRouterResponseError(
+          embeddedError.message || "Error devuelto por el proveedor en OpenRouter.",
+          numericCode,
+        );
+      }
+
+      const message = response.choices?.[0]?.message;
+      if (message?.refusal) {
+        throw new Error(`El modelo rechazó la transcripción: ${message.refusal}`);
+      }
+
+      const content = message?.content;
       if (typeof content !== "string") {
         throw new Error(
           "La respuesta del modelo no contiene texto válido en choices[0].message.content.",
@@ -272,7 +350,11 @@ export async function extractMarkdownFromImage({
         const baseDelay = 1000 * 2 ** (attempt - 1);
         const jitter = Math.floor(Math.random() * 250);
         const retryAfterMs = getRetryAfterMs(error);
-        const delayMs = Math.max(baseDelay + jitter, retryAfterMs ?? 0);
+        const cappedRetryAfter =
+          retryAfterMs !== undefined
+            ? Math.min(retryAfterMs, MAX_RETRY_AFTER_MS)
+            : 0;
+        const delayMs = Math.max(baseDelay + jitter, cappedRetryAfter);
 
         console.warn(
           `  ↻ Reintento ${attempt}/${maxAttempts - 1} en ${delayMs}ms (${formatErrorMessage(error)})`,

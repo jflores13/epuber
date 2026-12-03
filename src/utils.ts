@@ -59,19 +59,35 @@ export async function listSortedImages(inputDir: string): Promise<ImageFile[]> {
   }
 
   const entries = await readdir(inputDir, { withFileTypes: true });
-
-  const images: ImageFile[] = entries
-    .filter((entry) => {
-      if (!entry.isFile()) {
-        return false;
-      }
+  const candidates = await Promise.all(
+    entries.map(async (entry): Promise<ImageFile | null> => {
       const ext = path.extname(entry.name).toLowerCase();
-      return SUPPORTED_IMAGE_EXTENSIONS.has(ext);
-    })
-    .map((entry) => ({
-      filename: entry.name,
-      fullPath: path.join(inputDir, entry.name),
-    }))
+      if (!SUPPORTED_IMAGE_EXTENSIONS.has(ext)) {
+        return null;
+      }
+
+      const fullPath = path.join(inputDir, entry.name);
+      if (entry.isFile()) {
+        return { filename: entry.name, fullPath };
+      }
+
+      if (entry.isSymbolicLink()) {
+        try {
+          const targetStat = await stat(fullPath);
+          if (targetStat.isFile()) {
+            return { filename: entry.name, fullPath };
+          }
+        } catch {
+          return null;
+        }
+      }
+
+      return null;
+    }),
+  );
+
+  const images = candidates
+    .filter((item): item is ImageFile => item !== null)
     .sort((a, b) => naturalCompare(a.filename, b.filename));
 
   return images;
@@ -100,6 +116,27 @@ export function getCacheFilePath(cacheDir: string, imageFilename: string): strin
  */
 export async function ensureDir(dirPath: string): Promise<void> {
   await mkdir(dirPath, { recursive: true });
+}
+
+/**
+ * Validates that the output path is not an existing non-directory file and creates it if needed.
+ */
+export async function validateOutputDir(outputDir: string): Promise<void> {
+  try {
+    const existing = await stat(outputDir);
+    if (!existing.isDirectory()) {
+      throw new Error(
+        `La ruta de salida ya existe y no es una carpeta: ${outputDir}`,
+      );
+    }
+  } catch (error) {
+    const code = (error as { code?: unknown })?.code;
+    if (code !== "ENOENT") {
+      throw error;
+    }
+  }
+
+  await ensureDir(outputDir);
 }
 
 /**

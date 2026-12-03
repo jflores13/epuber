@@ -1,7 +1,7 @@
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
 import epubModule, { type Chapter, type Options } from "epub-gen-memory";
-import { marked } from "marked";
+import { Marked, type Tokens } from "marked";
 import { ensureDir, sanitizeFilename } from "./utils.js";
 
 export const DEFAULT_EPUB_CSS = `
@@ -145,12 +145,33 @@ const epubGenerator: EpubGeneratorFn =
     ? epubModule
     : (epubModule as unknown as { default: EpubGeneratorFn }).default;
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+const markdownParser = new Marked({
+  gfm: true,
+  breaks: false,
+  renderer: {
+    image({ text }: Tokens.Image): string {
+      const alt = text.trim();
+      return alt ? `<em>[Imagen: ${escapeHtml(alt)}]</em>` : "";
+    },
+  },
+});
+
 function stripInlineMarkdown(text: string): string {
   return text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
     .replace(/\*\*(.+?)\*\*/g, "$1")
-    .replace(/__(.+?)__/g, "$1")
+    .replace(/(^|\W)__(.+?)__(?=\W|$)/g, "$1$2")
     .replace(/\*(.+?)\*/g, "$1")
-    .replace(/_(.+?)_/g, "$1")
+    .replace(/(^|\W)_(.+?)_(?=\W|$)/g, "$1$2")
     .replace(/`(.+?)`/g, "$1")
     .trim();
 }
@@ -200,7 +221,7 @@ export function splitMarkdownIntoChapters(
     }
 
     if (!inFence) {
-      const h1Match = line.match(/^#\s+(.+?)\s*#*$/);
+      const h1Match = line.match(/^#\s+(.+?)(?:\s+#+)?\s*$/);
       if (h1Match) {
         flushCurrent();
         currentTitle = stripInlineMarkdown(h1Match[1]) || fallbackTitle;
@@ -244,10 +265,7 @@ export async function generateEpub({
 
   const htmlChapters: Chapter[] = await Promise.all(
     markdownChapters.map(async (chapter) => {
-      const html = await marked.parse(chapter.markdown, {
-        gfm: true,
-        breaks: false,
-      });
+      const html = await markdownParser.parse(chapter.markdown);
       return {
         title: chapter.title,
         content: html.trim().length > 0 ? html : "<p></p>",
@@ -263,6 +281,9 @@ export async function generateEpub({
     version: 3,
     lang: "es",
     prependChapterTitles: false,
+    ignoreFailedDownloads: true,
+    retryTimes: 1,
+    fetchTimeout: 5000,
     ...(author && author.trim() ? { author: author.trim() } : {}),
   };
 
