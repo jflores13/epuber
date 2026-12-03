@@ -1,4 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import OpenAI from "openai";
 import pLimit from "p-limit";
 import sharp from "sharp";
@@ -12,15 +13,17 @@ import {
 } from "./utils.js";
 
 export const OCR_SYSTEM_PROMPT = [
-  "Eres un especialista en digitalización y transcripción OCR de documentos.",
+  "Eres un especialista en digitalización y transcripción OCR de documentos y libros.",
   "Transcribe fielmente todo el texto visible de la imagen en formato Markdown limpio, conservando el idioma original del documento.",
   "Reglas estrictas:",
-  "1. Conserva la estructura semántica: títulos (#, ##, ###), párrafos, negritas (**texto**), cursivas (*texto*), listas ordenadas y no ordenadas, citas (>) y tablas en formato Markdown.",
-  "2. Elimina números de página, encabezados repetitivos de página (running headers) y pies de página decorativos o irrelevantes.",
-  "3. Une palabras divididas por guiones al final de línea para reconstruir las palabras completas.",
-  "4. No inventes, resumas ni corrijas el contenido más allá de unir palabras partidas por salto de línea.",
-  "5. Devuelve ÚNICAMENTE el contenido en Markdown: sin saludos, sin explicaciones, sin comentarios adicionales y sin bloques de código como ```markdown o ```.",
-  "6. Si la página está completamente en blanco o no contiene texto legible, devuelve una cadena vacía.",
+  "1. Si la foto muestra un libro abierto con dos páginas (izquierda y derecha), transcribe SIEMPRE toda la página izquierda completa de arriba a abajo primero y luego toda la página derecha completa de arriba a abajo. Nunca inviertas el orden de las páginas.",
+  "2. Conserva la estructura semántica: títulos (#, ##, ###), párrafos continuos, negritas (**texto**), cursivas (*texto*), listas ordenadas y no ordenadas, citas (>) y tablas en formato Markdown. Si un título aparece en varias líneas, únelo en una sola línea `# TÍTULO` con un espacio, sin insertar `<br>` ni etiquetas HTML.",
+  "3. Elimina números de página, encabezados repetitivos de página (nombre del autor o título del capítulo/cuento en la cornisa) y pies de página decorativos en AMBAS páginas (izquierda y derecha).",
+  "4. No insertes separadores `---` ni saltos artificiales entre la página izquierda y la derecha ni dentro de un mismo párrafo.",
+  "5. Une palabras divididas por guiones al final de línea y reconstruye los párrafos completos sin cortes de línea artificiales.",
+  "6. No inventes, resumas ni corrijas el contenido más allá de unir palabras partidas y párrafos continuos.",
+  "7. Devuelve ÚNICAMENTE el contenido en Markdown: sin saludos, sin explicaciones, sin comentarios adicionales y sin bloques de código como ```markdown o ```.",
+  "8. Si la página está completamente en blanco o no contiene texto legible, devuelve una cadena vacía.",
 ].join("\n");
 
 const RETRYABLE_NETWORK_CODES = new Set([
@@ -37,6 +40,12 @@ const RETRYABLE_NETWORK_CODES = new Set([
 const REQUEST_TIMEOUT_MS = 120_000;
 const MAX_RETRY_AFTER_MS = 60_000;
 
+export const OCR_MAX_TOKENS = 3000;
+export const OCR_MAX_TOKENS_WITH_REASONING = 5000;
+export const OCR_TEMPERATURE = 0.2;
+export const OCR_FREQUENCY_PENALTY = 0.2;
+export const DEFAULT_FALLBACK_MODEL = "google/gemini-3.5-flash-lite";
+
 export class OpenRouterResponseError extends Error {
   status?: number;
 
@@ -47,6 +56,13 @@ export class OpenRouterResponseError extends Error {
   }
 }
 
+export class OcrValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "OcrValidationError";
+  }
+}
+
 interface OpenRouterErrorEnvelope {
   error?: {
     code?: number | string;
@@ -54,9 +70,21 @@ interface OpenRouterErrorEnvelope {
   };
 }
 
+interface OpenRouterChatCompletionParams
+  extends OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming {
+  reasoning?: {
+    enabled?: boolean;
+    effort?: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+    exclude?: boolean;
+  };
+}
+
 export interface ExtractMarkdownOptions {
   client: OpenAI;
   model: string;
+  fallbackModel?: string;
+  reasoning?: boolean;
+  maxTokens?: number;
   imagePath: string;
   maxAttempts?: number;
 }
@@ -67,6 +95,9 @@ export interface ProcessBatchOptions {
   concurrency: number;
   force: boolean;
   model: string;
+  fallbackModel?: string;
+  reasoning?: boolean;
+  maxTokens?: number;
   apiKey?: string;
 }
 
@@ -232,6 +263,10 @@ function getRetryAfterMs(error: unknown): number | undefined {
 }
 
 function isRetryableError(error: unknown): boolean {
+  if (error instanceof OcrValidationError) {
+    return false;
+  }
+
   const status = getErrorStatus(error);
   if (status === 429 || (status !== undefined && status >= 500)) {
     return true;
@@ -278,43 +313,131 @@ function isRetryableError(error: unknown): boolean {
   return false;
 }
 
+const SEPARATOR_ONLY_LINE_REGEX = /^[|\s:\-=_*#`]+$/;
+const INLINE_REPETITION_REGEX = /([\p{L}\p{N}][^\r\n|]{5,120}?)(?:\s*\1){4,}/u;
+const WORD_REPETITION_REGEX = /\b([\p{L}\p{N}]{2,})\b(?:[,\s]+\1\b){5,}/iu;
+
 /**
- * Sends a single preprocessed image to OpenRouter and returns cleaned Markdown,
- * retrying transient network or 429/5xx errors with exponential backoff.
+ * Detects repetitive text loops (repeated lines, inline blocks, or words)
+ * in OCR Markdown output. Returns a description if detected, or null if valid.
  */
-export async function extractMarkdownFromImage({
+export function detectRepetitionLoop(markdown: string): string | null {
+  if (!markdown.trim()) {
+    return null;
+  }
+
+  const lines = markdown.split(/\r?\n/);
+  let prevLine = "";
+  let consecutiveCount = 0;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || SEPARATOR_ONLY_LINE_REGEX.test(trimmed)) {
+      prevLine = "";
+      consecutiveCount = 0;
+      continue;
+    }
+
+    const normalized = trimmed.replace(/\s+/g, " ");
+    if (normalized.length < 6) {
+      prevLine = "";
+      consecutiveCount = 0;
+      continue;
+    }
+
+    if (normalized === prevLine) {
+      consecutiveCount += 1;
+      if (consecutiveCount >= 5) {
+        return "línea repetida 5 o más veces seguidas";
+      }
+    } else {
+      prevLine = normalized;
+      consecutiveCount = 1;
+    }
+  }
+
+  if (INLINE_REPETITION_REGEX.test(markdown)) {
+    return "bloque de texto repetido 5 o más veces seguidas";
+  }
+
+  if (WORD_REPETITION_REGEX.test(markdown)) {
+    return "palabra repetida 6 o más veces seguidas";
+  }
+
+  return null;
+}
+
+/**
+ * Validates OCR output before caching: rejects truncated (`finish_reason: "length"`)
+ * or repetitive loop responses by throwing OcrValidationError.
+ */
+export function validateOcrOutput(
+  markdown: string,
+  finishReason: string | null | undefined,
+): void {
+  if (finishReason === "length") {
+    throw new OcrValidationError(
+      'la respuesta alcanzó el límite max_tokens (finish_reason: "length")',
+    );
+  }
+
+  const repetitionReason = detectRepetitionLoop(markdown);
+  if (repetitionReason) {
+    throw new OcrValidationError(
+      `posible bucle de repetición detectado (${repetitionReason})`,
+    );
+  }
+}
+
+interface RequestModelMarkdownOptions {
+  client: OpenAI;
+  model: string;
+  dataUri: string;
+  reasoning: boolean;
+  maxTokens: number;
+  maxAttempts: number;
+}
+
+async function requestModelMarkdown({
   client,
   model,
-  imagePath,
-  maxAttempts = 3,
-}: ExtractMarkdownOptions): Promise<string> {
-  const dataUri = await preprocessImageToDataUri(imagePath);
+  dataUri,
+  reasoning,
+  maxTokens,
+  maxAttempts,
+}: RequestModelMarkdownOptions): Promise<string> {
+  const requestBody: OpenRouterChatCompletionParams = {
+    model,
+    max_tokens: maxTokens,
+    temperature: OCR_TEMPERATURE,
+    frequency_penalty: OCR_FREQUENCY_PENALTY,
+    reasoning: reasoning ? { effort: "low" } : { enabled: false },
+    messages: [
+      {
+        role: "system",
+        content: OCR_SYSTEM_PROMPT,
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Transcribe esta imagen a Markdown siguiendo estrictamente las instrucciones.",
+          },
+          {
+            type: "image_url",
+            image_url: { url: dataUri },
+          },
+        ],
+      },
+    ],
+  };
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      const response = await client.chat.completions.create({
-        model,
-        temperature: 0,
-        messages: [
-          {
-            role: "system",
-            content: OCR_SYSTEM_PROMPT,
-          },
-          {
-            role: "user",
-            content: [
-              {
-                type: "text",
-                text: "Transcribe esta imagen a Markdown siguiendo estrictamente las instrucciones.",
-              },
-              {
-                type: "image_url",
-                image_url: { url: dataUri },
-              },
-            ],
-          },
-        ],
-      });
+      const response = await client.chat.completions.create(
+        requestBody as OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming,
+      );
 
       const embeddedError = (response as unknown as OpenRouterErrorEnvelope)
         .error;
@@ -332,7 +455,8 @@ export async function extractMarkdownFromImage({
         );
       }
 
-      const message = response.choices?.[0]?.message;
+      const choice = response.choices?.[0];
+      const message = choice?.message;
       if (message?.refusal) {
         throw new Error(`El modelo rechazó la transcripción: ${message.refusal}`);
       }
@@ -344,7 +468,9 @@ export async function extractMarkdownFromImage({
         );
       }
 
-      return cleanMarkdownOutput(content);
+      const cleaned = cleanMarkdownOutput(content);
+      validateOcrOutput(cleaned, choice?.finish_reason);
+      return cleaned;
     } catch (error) {
       if (attempt < maxAttempts && isRetryableError(error)) {
         const baseDelay = 1000 * 2 ** (attempt - 1);
@@ -370,6 +496,56 @@ export async function extractMarkdownFromImage({
 }
 
 /**
+ * Sends a single preprocessed image to OpenRouter and returns validated Markdown,
+ * retrying transient network/429/5xx errors with exponential backoff and falling back
+ * to an alternate model if output validation detects truncation or repetition loops.
+ */
+export async function extractMarkdownFromImage({
+  client,
+  model,
+  fallbackModel,
+  reasoning = false,
+  maxTokens,
+  imagePath,
+  maxAttempts = 3,
+}: ExtractMarkdownOptions): Promise<string> {
+  const dataUri = await preprocessImageToDataUri(imagePath);
+  const resolvedMaxTokens =
+    maxTokens ?? (reasoning ? OCR_MAX_TOKENS_WITH_REASONING : OCR_MAX_TOKENS);
+
+  try {
+    return await requestModelMarkdown({
+      client,
+      model,
+      dataUri,
+      reasoning,
+      maxTokens: resolvedMaxTokens,
+      maxAttempts,
+    });
+  } catch (error) {
+    const trimmedFallback = fallbackModel?.trim();
+    if (
+      error instanceof OcrValidationError &&
+      trimmedFallback &&
+      trimmedFallback !== model
+    ) {
+      console.warn(
+        `  ⚠ Validación fallida en ${path.basename(imagePath)} con ${model} (${error.message}). Reintentando con fallback: ${trimmedFallback}...`,
+      );
+      return await requestModelMarkdown({
+        client,
+        model: trimmedFallback,
+        dataUri,
+        reasoning,
+        maxTokens: resolvedMaxTokens,
+        maxAttempts,
+      });
+    }
+    throw error;
+  }
+}
+
+/**
  * Processes a list of images with concurrency control and per-image Markdown caching.
  */
 export async function processImagesBatch({
@@ -378,6 +554,9 @@ export async function processImagesBatch({
   concurrency,
   force,
   model,
+  fallbackModel,
+  reasoning = false,
+  maxTokens,
   apiKey,
 }: ProcessBatchOptions): Promise<BatchProcessSummary> {
   await ensureDir(cacheDir);
@@ -423,6 +602,9 @@ export async function processImagesBatch({
           const markdown = await extractMarkdownFromImage({
             client: client!,
             model,
+            fallbackModel,
+            reasoning,
+            maxTokens,
             imagePath: item.image.fullPath,
           });
 

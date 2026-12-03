@@ -4,3 +4,5 @@ node_modules/
 dist/
 salida/
 paginas/
+.DS_Store
+**/.DS_Store

@@ -177,6 +177,31 @@ export function parsePositiveInt(value: string, optionName: string): number {
 }
 
 /**
+ * Parses a boolean environment variable, returning defaultValue if unset or empty.
+ */
+export function parseBooleanEnv(
+  value: string | undefined,
+  defaultValue: boolean,
+  name: string,
+): boolean {
+  if (value === undefined || value.trim() === "") {
+    return defaultValue;
+  }
+
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1" || normalized === "yes" || normalized === "on") {
+    return true;
+  }
+  if (normalized === "false" || normalized === "0" || normalized === "no" || normalized === "off") {
+    return false;
+  }
+
+  throw new Error(
+    `El valor de ${name} debe ser booleano (true/false, recibido: "${value}").`,
+  );
+}
+
+/**
  * Extracts a clean, human-readable message from an unknown error value.
  */
 export function formatErrorMessage(error: unknown): string {

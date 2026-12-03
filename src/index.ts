@@ -2,11 +2,17 @@ import "dotenv/config";
 import path from "node:path";
 import { Command } from "commander";
 import { generateEpub } from "./epub.js";
-import { processImagesBatch } from "./ocr.js";
+import {
+  DEFAULT_FALLBACK_MODEL,
+  OCR_MAX_TOKENS,
+  OCR_MAX_TOKENS_WITH_REASONING,
+  processImagesBatch,
+} from "./ocr.js";
 import {
   formatErrorMessage,
   getCacheDir,
   listSortedImages,
+  parseBooleanEnv,
   parsePositiveInt,
   validateOutputDir,
 } from "./utils.js";
@@ -19,6 +25,7 @@ interface CliOptions {
   title: string;
   author?: string;
   model?: string;
+  fallbackModel?: string;
   concurrency: string;
   force: boolean;
 }
@@ -44,6 +51,10 @@ async function main(): Promise<void> {
     .option(
       "-m, --model <modelo>",
       `Modelo de OpenRouter a utilizar (sobrescribe OPENROUTER_MODEL; default: ${DEFAULT_MODEL})`,
+    )
+    .option(
+      "--fallback-model <modelo>",
+      `Modelo alternativo si se detecta bucle o truncado (sobrescribe OPENROUTER_FALLBACK_MODEL; default: ${DEFAULT_FALLBACK_MODEL})`,
     )
     .option(
       "-c, --concurrency <número>",
@@ -72,6 +83,21 @@ async function main(): Promise<void> {
     opts.model?.trim() ||
     process.env.OPENROUTER_MODEL?.trim() ||
     DEFAULT_MODEL;
+  const fallbackModel =
+    opts.fallbackModel?.trim() ||
+    process.env.OPENROUTER_FALLBACK_MODEL?.trim() ||
+    DEFAULT_FALLBACK_MODEL;
+  const reasoning = parseBooleanEnv(
+    process.env.OPENROUTER_REASONING,
+    false,
+    "OPENROUTER_REASONING",
+  );
+  const rawMaxTokens = process.env.OPENROUTER_MAX_TOKENS?.trim();
+  const maxTokens = rawMaxTokens
+    ? parsePositiveInt(rawMaxTokens, "OPENROUTER_MAX_TOKENS")
+    : reasoning
+      ? OCR_MAX_TOKENS_WITH_REASONING
+      : OCR_MAX_TOKENS;
   const cacheDir = getCacheDir(title);
 
   const images = await listSortedImages(inputDir);
@@ -89,6 +115,11 @@ async function main(): Promise<void> {
   }
   console.log(`Imágenes:     ${images.length} encontradas`);
   console.log(`Modelo:       ${model}`);
+  console.log(`Fallback:     ${fallbackModel}`);
+  console.log(
+    `Razonamiento: ${reasoning ? "habilitado (effort: low)" : "deshabilitado"}`,
+  );
+  console.log(`Max tokens:   ${maxTokens}`);
   console.log(`Concurrencia: ${concurrency}`);
   console.log(`Caché:        ${cacheDir}${opts.force ? " (ignorada con --force)" : ""}`);
   console.log("");
@@ -99,6 +130,9 @@ async function main(): Promise<void> {
     concurrency,
     force: opts.force,
     model,
+    fallbackModel,
+    reasoning,
+    maxTokens,
     apiKey: process.env.OPENROUTER_API_KEY,
   });
 
